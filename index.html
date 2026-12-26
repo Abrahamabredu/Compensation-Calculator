@@ -234,6 +234,7 @@ var CAPS = {
   manageUsers:      ['ADMIN'],
   editRef:          ['ADMIN'],
   calculator:       ['HR', 'FINANCE', 'CEO'],
+  assessment:       ['HR', 'FINANCE', 'CEO'],
   viewRef:          ['HR', 'FINANCE', 'CEO', 'ADMIN', 'SUPERVISOR', 'EMPLOYEE'],
   editSettings:     ['ADMIN'],
   viewAs:           ['ADMIN'],
@@ -261,8 +262,11 @@ var ENT = {
       F('category', 'Role / function category', 'select', { opts: 'RoleCategory', group: 'Role & grade' }),
       F('criticality', 'Criticality', 'select', { opts: 'Criticality', group: 'Role & grade' }),
       F('tier', 'Competency tier (Technical)', 'select', { opts: 'Tier', group: 'Role & grade', help: 'Sets the offshore deployment day-rate. Technical stream only.' }),
+      F('education', 'Highest education', 'select', { opts: 'EducationLevel', group: 'Evidence for grade', help: 'With years in the field, certificates and responsibility, this gives the evidence-based grade.' }),
+      F('profCert', 'Professional certification / membership', 'select', { opts: 'ProfCert', group: 'Evidence for grade' }),
+      F('responsibility', 'Scope of responsibility', 'select', { opts: 'Responsibility', group: 'Evidence for grade' }),
       F('risk', 'Working-conditions risk', 'select', { req: true, opts: 'Risk', group: 'Role & grade' }),
-      F('years', 'Years of relevant experience', 'number', { min: 0, max: 50, group: 'Role & grade' }),
+      F('years', 'Years in the field (relevant experience)', 'number', { min: 0, max: 50, group: 'Role & grade' }),
       F('supervisorEmail', 'Supervisor e-mail', 'email', { group: 'Role & grade', help: 'The supervisor can see this person and record the Recommended approval.' }),
       F('salary', 'Approved net monthly salary (GHS)', 'money', { req: true, min: 1, max: 1000000, group: 'Salary & appraisal', pay: true }),
       F('exceptionNote', 'Framework exception – documented justification', 'text', { group: 'Salary & appraisal', pay: true, help: 'Policy: any exception (salary outside the band, temporary employee brought into the framework) needs documented justification and CEO approval.' }),
@@ -395,6 +399,8 @@ var DEFAULT_SETTINGS = [
   ['readyThreshold', 0.90, 'Readiness: Ready for progression review at or above'],
   ['onTrackThreshold', 0.70, 'Readiness: On track at or above'],
   ['readinessMinComponents', 3, 'Readiness: minimum components that must have data'],
+  ['gwExp', 0.20, 'Grade evidence weight: years in the field'], ['gwEdu', 0.15, 'Grade evidence weight: education'], ['gwCert', 0.30, 'Grade evidence weight: certificates'], ['gwResp', 0.25, 'Grade evidence weight: scope of responsibility'], ['gwPerf', 0.10, 'Grade evidence weight: performance (left out when no rating)'],
+  ['cutsTech', '2.2,2.8,3.4,4.0', 'Evidence score cut-offs between TG1|TG2|TG3|TG4|TG5 (1-5 scale)'], ['cutsAdmin', '2.3,2.9,3.5,4.2,4.6', 'Evidence score cut-offs between G1|G2|G3|G4|G5 (1-5 scale)'],
   ['rwCert', 0.35, 'Readiness weight: certificate coverage'], ['rwComp', 0.35, 'Readiness weight: competency score'], ['rwExp', 0.10, 'Readiness weight: experience'], ['rwPerf', 0.10, 'Readiness weight: performance'], ['rwAppr', 0.10, 'Readiness weight: appraisal current'],
   ['skillFloor', 1, 'Skill score floor'], ['skillCap', 10, 'Skill score cap'],
   ['staffPrefix', 'AI', 'Prefix for staff IDs (AIyy###)'], ['contractorPrefix', 'FL', 'Prefix for contractor IDs (FL###)'],
@@ -408,7 +414,6 @@ var DEFAULT_SETTINGS = [
 function entFields(name) { return ENT[name].fields; }
 function entCols(name) { return ENT[name].fields.map(function (f) { return f.k; }); }
 function can(role, cap) { return (CAPS[cap] || []).indexOf(role) >= 0; }
-
 
 /* ===================== Engine.gs ===================== */
 /**
@@ -519,6 +524,65 @@ var Engine = (function () {
     if (Y(e.passportHeld) && !S(e.passportExpiry)) m.push('Passport expiry date missing');
     if (Y(e.ghanaCardHeld) && !S(e.ghanaCardExpiry)) m.push('Ghana Card expiry date missing');
     return m;
+  }
+
+
+  /* ---------- evidence-based grade and pay check (decision support only; never changes pay) ---------- */
+  var EDU_PTS = ['Secondary / Artisan / Apprenticeship', 'Technical institute / Diploma / Certificate', 'HND / B.Tech / Polytechnic', "Bachelor's degree", "Master's degree or higher"];
+  var PROF_PTS = { 'None': 1, 'Certificate / short course': 2, 'Part-qualified professional': 3, 'Full professional membership': 4 };
+  var RESP_PTS = ['Entry level (close supervision)', 'Intermediate (little supervision)', 'Specialist / senior (works independently)', 'Supervisory (leads a team)', 'Management (department or base head)'];
+  var RATING_PTS = { 'Outstanding Performance': 5, 'Exceeds Expectations': 4, 'Meets Expectations': 3, 'Improvement Required': 2, 'Unsatisfactory Performance': 1 };
+  function expPoints(y) { y = N(y); return y < 2 ? 1 : y < 4 ? 2 : y < 7 ? 3 : y < 11 ? 4 : 5; }
+  function certPoints(c, e, valid) {
+    var best = 1, fam = {}, n = 0;
+    Object.keys(valid || {}).forEach(function (l) {
+      var x = c.compByLabel[l]; if (!x) return; var lv = parseInt(String(x.level).replace(/\D/g, ''), 10) || 0, cat = String(x.category), p;
+      if (/Offshore Safety/.test(cat)) p = 1.5;
+      else if (/Core NDT|Rope Access|Access Systems|Group Access/.test(cat) && !/Instructor/.test(x.competency)) p = lv ? Math.min(4, lv + 1) : 3;
+      else if (/Advanced NDT|Integrity|Electrical|Instructor/.test(cat + x.competency) || /Advanced/.test(x.level)) p = 4;
+      else p = 2.5;
+      if (p > best) best = p; if (!/Offshore Safety/.test(cat)) { fam[x.competency] = 1; } n++;
+    });
+    var prof = PROF_PTS[S(e.profCert)] || 1; if (prof > best) best = prof;
+    var breadth = Math.min(1, 0.5 * Math.max(0, Object.keys(fam).length - 1));
+    return Math.min(5, best + (best > 1 ? breadth : 0));
+  }
+  function cuts(c, stream) { var k = stream === 'Technical' ? 'cutsTech' : 'cutsAdmin', s = String(c.settings[k] === undefined || c.settings[k] === '' ? (stream === 'Technical' ? '2.2,2.8,3.4,4.0' : '2.3,2.9,3.5,4.2,4.6') : c.settings[k]); return s.split(',').map(Number).filter(isFinite); }
+  function assess(c, e, valid) {
+    var out = { status: '', score: null, grade: '', gradeLabel: '', comp: null, match: '', zone: '', zoneLow: null, zoneHigh: null, expected: null, verdict: '', gap: null, gapPct: null, notes: [] };
+    if (!inFramework(e)) { out.status = 'Outside framework'; return out; }
+    var gr = c.gradeBy[(c.roleBy[e.role] || {}).grade] || null; out.currentGrade = gr ? gr.grade : '';
+    var miss = []; if (!S(e.education)) miss.push('education'); if (!S(e.responsibility)) miss.push('scope of responsibility'); if (!isNum(e.years) && S(e.years) === '') miss.push('years in the field');
+    if (miss.length) { out.status = 'Needs ' + miss.join(', '); return out; }
+    var ei = Math.max(0, EDU_PTS.indexOf(S(e.education))) + 1, ri = Math.max(0, RESP_PTS.indexOf(S(e.responsibility))) + 1;
+    var pp = RATING_PTS[S(e.rating)] || null, xp = expPoints(e.years), cp = certPoints(c, e, valid);
+    var W = { experience: setting(c, 'gwExp', 0.2), education: setting(c, 'gwEdu', 0.15), certification: setting(c, 'gwCert', 0.3), responsibility: setting(c, 'gwResp', 0.25), performance: pp ? setting(c, 'gwPerf', 0.1) : 0 };
+    var V = { experience: xp, education: ei, certification: cp, responsibility: ri, performance: pp || 0 }, tw = 0, sc = 0;
+    Object.keys(W).forEach(function (k) { tw += W[k]; sc += W[k] * V[k]; }); sc = sc / tw;
+    out.score = Math.round(sc * 100) / 100; out.comp = V; out.weights = W; out.status = 'OK';
+    var tech = e.stream === 'Technical', ct = cuts(c, e.stream), idx = 0; ct.forEach(function (x) { if (sc >= x) idx++; });
+    var names = tech ? ['TG1', 'TG2', 'TG3', 'TG4', 'TG5'] : ['G1', 'G2', 'G3', 'G4', 'G5'], need = tech ? { TG5: 4 } : { G4: 4, G5: 4 };
+    if (idx > names.length - 1) idx = names.length - 1;
+    while (idx > 0 && need[names[idx]] && ri < need[names[idx]]) { idx--; out.notes.push('Held below ' + names[idx + 1] + ': it needs a supervisory or management scope'); }
+    out.grade = names[idx]; var g = c.gradeBy[out.grade]; out.gradeLabel = g ? g.career : '';
+    var lo = idx === 0 ? 1 : ct[idx - 1], hi = idx < ct.length ? ct[idx] : 5, p = Math.max(0, Math.min(1, (sc - lo) / (hi - lo)));
+    out.position = Math.round(p * 100) / 100;
+    if (g && N(g.mid) > 0 && N(g.max) > 0) {
+      var dv = setting(c, 'devPct', 0.9), mk = setting(c, 'mktPct', 1.1), a = g.min, b = g.mid * dv, d = g.mid * mk, m = g.max;
+      out.zone = p < 1 / 3 ? 'Developing' : p < 2 / 3 ? 'Fully Competent' : 'Advanced / High Contributor';
+      out.zoneLow = p < 1 / 3 ? a : p < 2 / 3 ? b : d; out.zoneHigh = p < 1 / 3 ? b : p < 2 / 3 ? d : m;
+      if (out.zoneHigh - out.zoneLow < 0.02 * g.mid) { if (p < 1 / 3) { out.zone = 'Developing'; out.zoneHigh = d; } else { out.zoneLow = b; } }
+      out.expected = Math.round(p < 1 / 3 ? a + (b - a) * (p * 3) : p < 2 / 3 ? b + (d - b) * ((p - 1 / 3) * 3) : d + (m - d) * ((p - 2 / 3) * 3));
+      var sal = N(e.salary);
+      if (sal > 0) {
+        if (sal < out.zoneLow) { out.verdict = 'Below what the evidence supports'; out.gap = Math.round(sal - out.zoneLow); }
+        else if (sal > out.zoneHigh) { out.verdict = 'Above what the evidence supports'; out.gap = Math.round(sal - out.zoneHigh); }
+        else { out.verdict = 'Consistent with the evidence'; out.gap = 0; }
+        out.gapPct = out.expected ? Math.round((sal - out.expected) / out.expected * 1000) / 10 : null;
+      }
+    }
+    if (out.currentGrade) { var ca = names.indexOf(out.currentGrade); out.match = ca < 0 ? 'Not comparable' : (ca === idx ? 'Same grade' : (ca < idx ? 'Evidence supports a higher grade' : 'Assigned grade is above the evidence')); }
+    return out;
   }
 
   /** Policy scope: permanent employees. Temporary staff only when Management has approved (documented in the exception field). Contractors, consultants, interns and national-service personnel are outside the framework. */
@@ -677,7 +741,7 @@ var Engine = (function () {
       approvalHave: Object.keys(ap.have), approvalHistory: ap.history,
       nextAppraisalDue: nextDue, appraisalCheck: apprCheck, certsCounted: certsCounted, certsSinceAppraisal: sinceAppr,
       reviewLow: pb ? pb.low : null, reviewHigh: pb ? pb.high : null, rentAnnual: base * 12 * setting(c, 'rentPct', 0.1),
-      offshoreReady: ready.ready, offshoreMissing: ready.missing, idValid: ready.idValid, readiness: rd, flags: flags
+      assessment: assess(c, e, valid), offshoreReady: ready.ready, offshoreMissing: ready.missing, idValid: ready.idValid, readiness: rd, flags: flags
     };
   }
 
@@ -741,10 +805,9 @@ var Engine = (function () {
     return { slope: slope, intercept: icpt, rsq: r2v, n: n, rows: rows, byLevel: byLevel };
   }
 
-  return { buildContext: buildContext, compute: compute, approvalState: approvalState, employeeIssues: employeeIssues, jobEvaluation: jobEvaluation, skillEvidence: skillEvidence,
+  return { assessOne: function (c, e, valid) { return assess(c, e, valid); }, buildContext: buildContext, compute: compute, approvalState: approvalState, employeeIssues: employeeIssues, jobEvaluation: jobEvaluation, skillEvidence: skillEvidence,
            addMonths: addMonths, wholeMonths: wholeMonths, daysUntil: daysUntil, validLabels: validLabels, offshoreReadiness: offshoreReadiness, N: N, r2: r2, STAGES: STG, setting: setting };
 })();
-
 
 /* ===================== Seed.gs ===================== */
 /** Seed.gs – GENERATED from the Career Framework, Progression & Compensation Policy (grades, bands, roles) plus v4.1 premium/competency reference data and SAMPLE demo data. Do not edit by hand. */
@@ -2461,6 +2524,26 @@ var SEED = {
    "Supervisory",
    "Management",
    "Support"
+  ],
+  "EducationLevel": [
+   "Secondary / Artisan / Apprenticeship",
+   "Technical institute / Diploma / Certificate",
+   "HND / B.Tech / Polytechnic",
+   "Bachelor's degree",
+   "Master's degree or higher"
+  ],
+  "ProfCert": [
+   "None",
+   "Certificate / short course",
+   "Part-qualified professional",
+   "Full professional membership"
+  ],
+  "Responsibility": [
+   "Entry level (close supervision)",
+   "Intermediate (little supervision)",
+   "Specialist / senior (works independently)",
+   "Supervisory (leads a team)",
+   "Management (department or base head)"
   ]
  },
  "levelLists": {
@@ -2528,7 +2611,10 @@ var SEED = {
    34,
    40,
    "No",
-   ""
+   "",
+   "HND / B.Tech / Polytechnic",
+   "None",
+   "Specialist / senior (works independently)"
   ],
   [
    "EMP-002",
@@ -2563,7 +2649,10 @@ var SEED = {
    52,
    56,
    "No",
-   "SAMPLE: legacy salary retained pending CEO review of exception"
+   "SAMPLE: legacy salary retained pending CEO review of exception",
+   "Bachelor's degree",
+   "Certificate / short course",
+   "Specialist / senior (works independently)"
   ],
   [
    "EMP-003",
@@ -2598,7 +2687,10 @@ var SEED = {
    null,
    null,
    "No",
-   ""
+   "",
+   "Bachelor's degree",
+   "None",
+   "Entry level (close supervision)"
   ],
   [
    "EMP-004",
@@ -2633,7 +2725,10 @@ var SEED = {
    null,
    null,
    "No",
-   ""
+   "",
+   "Bachelor's degree",
+   "Part-qualified professional",
+   "Supervisory (leads a team)"
   ],
   [
    "EMP-005",
@@ -2668,7 +2763,10 @@ var SEED = {
    null,
    null,
    "No",
-   ""
+   "",
+   "Bachelor's degree",
+   "Full professional membership",
+   "Supervisory (leads a team)"
   ],
   [
    "EMP-006",
@@ -2703,7 +2801,10 @@ var SEED = {
    28,
    40,
    "No",
-   ""
+   "",
+   "Technical institute / Diploma / Certificate",
+   "None",
+   "Intermediate (little supervision)"
   ]
  ],
  "demoCerts": [
@@ -2971,7 +3072,6 @@ var SEED = {
  ]
 };
 
-
 /* ===================== Data.gs ===================== */
 /**
  * Data.gs – thin repository layer over Google Sheets (the "database").
@@ -3091,7 +3191,6 @@ var DB = (function () {
   return api;
 })();
 
-
 /* ===================== Auth.gs ===================== */
 /**
  * Auth.gs – identity, roles and row-level security.
@@ -3171,7 +3270,6 @@ var Auth = (function () {
   }
   return { current: current, scope: scope, canSee: canSee, isSelf: isSelf, require: require, mask: mask, myEmail: myEmail };
 })();
-
 
 /* ===================== Setup.gs ===================== */
 /**
@@ -3273,7 +3371,7 @@ function loadDemoData(actor) {
   var E = SEED.demoEmployees, ts = DB.now(), emps = [], sheets = [];
   E.forEach(function (r) {
     emps.push({ id: r[0], name: r[1], stream: r[2], department: r[3], role: r[4], years: r[5], risk: r[6], tier: r[7], salary: r[8], rating: r[9], lastAppraisal: r[10], appraisalStatus: r[11], appraisalCycle: r[12], salaryEffective: r[13], prevSalary: r[14], dueDate: r[15],
-      backPayApproved: r[16], standingAllowances: r[19], deploymentFlag: r[18], passportHeld: r[20], passportExpiry: r[21], notes: r[22], ghanaCardHeld: r[23], ghanaCardExpiry: r[24], employmentType: r[25], secondaryRole: r[26], category: r[27], criticality: r[28], compAchieved: r[29], compRequired: r[30], safetyConcern: r[31], exceptionNote: r[32] || '', email: '', supervisorEmail: '', status: 'Active', createdBy: 'demo', createdAt: ts, updatedAt: ts });
+      backPayApproved: r[16], standingAllowances: r[19], deploymentFlag: r[18], passportHeld: r[20], passportExpiry: r[21], notes: r[22], ghanaCardHeld: r[23], ghanaCardExpiry: r[24], employmentType: r[25], secondaryRole: r[26], category: r[27], criticality: r[28], compAchieved: r[29], compRequired: r[30], safetyConcern: r[31], exceptionNote: r[32] || '', education: r[33] || '', profCert: r[34] || '', responsibility: r[35] || '', email: '', supervisorEmail: '', status: 'Active', createdBy: 'demo', createdAt: ts, updatedAt: ts });
     sheets.push({ id: 'TS-' + ('00000' + (sheets.length + 1)).slice(-5), period: '2026-M11', employeeId: r[0], daysWorked: r[17], notes: 'demo', createdBy: 'demo', createdAt: ts });
   });
   DB.insertMany('employee', emps); DB.insertMany('timesheet', sheets);
@@ -3300,7 +3398,6 @@ function showFilesFolder() {
   DB.reset(); var f = Files.root();
   SpreadsheetApp.getUi().alert('Photos and certificate proofs are stored privately in this Google Drive folder:\n\n' + f.getName() + '\n' + f.getUrl() + '\n\nDo not share it. To move the system to another account, transfer ownership of this folder together with the spreadsheet.');
 }
-
 
 /* ===================== Services.gs ===================== */
 /**
@@ -3419,7 +3516,7 @@ var Calc = (function () {
   }
   function hidePay(o) {   // strip money from a result for users who may not see pay
     var z = ['base', 'recurring', 'backPay', 'totalDue', 'payable', 'held', 'rentAnnual', 'compaRatio', 'reviewLow', 'reviewHigh'];
-    z.forEach(function (k) { o[k] = null; }); o.band = null; o.bandPosition = ''; o.premiums = null; o.standing = null; o.backMonths = 0; o.offshoreLines = o.offshoreLines.map(function (l) { l.total = null; l.deployment = l.specialist = l.vdeck = l.teamLead = l.rope = null; return l; });
+    z.forEach(function (k) { o[k] = null; }); o.assessment = null; o.band = null; o.bandPosition = ''; o.premiums = null; o.standing = null; o.backMonths = 0; o.offshoreLines = o.offshoreLines.map(function (l) { l.total = null; l.deployment = l.specialist = l.vdeck = l.teamLead = l.rope = null; return l; });
     o.assignmentLines = o.assignmentLines.map(function (l) { l.amount = null; l.rate = null; return l; }); return o;
   }
   return { index: index, one: one, all: all, pub: pub, periodObj: periodObj, defaultPeriod: defaultPeriod, hidePay: hidePay, group: group };
@@ -3912,7 +4009,7 @@ Svc.calcPreview = function (user, p) {
   var salary = num(p.salary, 0); if (!(salary > 0)) salary = gr && Number(gr.mid) > 0 ? Number(gr.mid) : (gr ? Number(gr.min) : 0);
   var tech = rl.stream === 'Technical';
   var e = { id: '(calculator)', name: 'Scenario', stream: rl.stream, department: String(p.department || (tech && (C.offshoreDepts || [])[0]) || ''), role: role, employmentType: String(p.employmentType || 'Permanent'), salary: salary,
-    tier: tech ? String(p.tier || '') : '', risk: String(p.risk || ''), rating: String(p.rating || ''), years: num(p.years, 0), standingAllowances: yn(p.standingAllowances || 'Yes'),
+    tier: tech ? String(p.tier || '') : '', risk: String(p.risk || ''), rating: String(p.rating || ''), years: num(p.years, 0), education: String(p.education || ''), profCert: String(p.profCert || 'None'), responsibility: String(p.responsibility || ''), standingAllowances: yn(p.standingAllowances || 'Yes'),
     deploymentFlag: yn(p.deploymentFlag), passportHeld: yn(p.passportHeld), passportExpiry: yn(p.passportHeld) === 'Yes' ? '2099-12-31' : '', ghanaCardHeld: yn(p.ghanaCardHeld), ghanaCardExpiry: yn(p.ghanaCardHeld) === 'Yes' ? '2099-12-31' : '', status: 'Active',
     exceptionNote: String(p.exceptionNote || '').slice(0, 200), lastAppraisal: val, appraisalCycle: '2099-H1', backPayApproved: 'No', safetyConcern: 'No' };
   var certs = (Array.isArray(p.certs) ? p.certs : []).slice(0, 60).map(function (l) { return { certificate: String(l), status: 'Approved', attained: '2000-01-01', expiry: '' }; });
@@ -3923,12 +4020,52 @@ Svc.calcPreview = function (user, p) {
   var d = { certs: certs, assigns: asg, offs: off, days: num(p.daysWorked, null), approvals: [] };
   var r = Calc.pub(Engine.compute(C, e, { valuationDate: val }, d));
   r.flags = (r.flags || []).filter(function (f) { return !/appraisal|timesheet|outside the offshore departments|cert\(s\) attained/i.test(f); });
+  if (r.assessment && !(num(p.salary, 0) > 0)) { r.assessment.verdict = ''; r.assessment.gap = null; r.assessment.gapPct = null; }
   r.salaryUsed = salary; r.salaryFromMidpoint = !(num(p.salary, 0) > 0); r.valuationDate = val;
   return r;
 };
+/** Maps free text such as "NDT Level II SNT-TC-1A; IRATA Rope Access Technician 2; Rigger stage 3" to certificate labels. */
+function matchCertText_(text, labels) {
+  var t = ' ' + String(text || '').toLowerCase().replace(/[\n;,]+/g, ' ; ') + ' ', out = {}, rom = { i: 1, ii: 2, iii: 3 };
+  function lvl(s) { s = String(s).toLowerCase(); return rom[s] || parseInt(s, 10) || 0; }
+  labels.forEach(function (l) { if (t.indexOf(' ' + l.toLowerCase() + ' ') >= 0 || t.indexOf(l.toLowerCase()) >= 0) out[l] = 1; });
+  var m, re = /(ndt|cswip)[^;]{0,40}?level\s*(iii|ii|i|[123])\b/g; while ((m = re.exec(t))) { var l1 = 'NDT Level ' + lvl(m[2]); if (labels.indexOf(l1) >= 0) out[l1] = 1; }
+  re = /irata[^;]{0,40}?(?:level|technician)\s*(iii|ii|i|[123])\b/g; while ((m = re.exec(t))) { var l2 = 'IRATA Level ' + lvl(m[1]); if (labels.indexOf(l2) >= 0) out[l2] = 1; }
+  re = /rope access[^;]{0,30}?(?:level|technician)\s*(iii|ii|i|[123])\b/g; while ((m = re.exec(t))) { var l3 = 'IRATA Level ' + lvl(m[1]); if (labels.indexOf(l3) >= 0) out[l3] = 1; }
+  re = /rigger[^;]{0,12}?(?:stage|s)\s*([1-4])/g; while ((m = re.exec(t))) { var l4 = 'Rigger S' + m[1]; if (labels.indexOf(l4) >= 0) out[l4] = 1; }
+  if (/\brigg(er|ing)\b/.test(t) && labels.indexOf('Rigger') >= 0) out['Rigger'] = 1;
+  if (/bosiet|basic offshore safety/.test(t)) out['BOSIET'] = 1; if (/foet/.test(t)) out['FOET'] = 1; if (/imist/.test(t)) out['IMIST'] = 1;
+  if (/leea/.test(t) && labels.indexOf('LEEA-related competency') >= 0) out['LEEA-related competency'] = 1;
+  if (/loler|lifting operations/.test(t) && labels.indexOf('LOLER Competent Person') >= 0) out['LOLER Competent Person'] = 1;
+  if (/compex/.test(t)) out['CompEx'] = 1;
+  return Object.keys(out).filter(function (k) { return labels.indexOf(k) >= 0; });
+}
+function assessRow_(C, r) {
+  var roleName = String(r.role || ''), rl = C.roleBy[roleName] || null, stream = String(r.stream || (rl && rl.stream) || 'Technical');
+  var labels = Object.keys(C.compByLabel), certs = Array.isArray(r.certs) ? r.certs : matchCertText_(r.certsText, labels), valid = {};
+  certs.forEach(function (l) { valid[l] = true; });
+  var e = { id: String(r.label || ''), name: String(r.label || ''), stream: stream, role: roleName, employmentType: 'Permanent', salary: Number(r.salary) || 0, years: r.years === '' || r.years === null || r.years === undefined ? '' : Number(r.years),
+    education: String(r.education || ''), profCert: String(r.profCert || 'None'), responsibility: String(r.responsibility || ''), rating: String(r.rating || '') };
+  var a = Engine.assessOne(C, e, valid); a.certsMatched = certs; a.salary = e.salary; a.label = e.id; a.role = roleName; a.stream = stream;
+  if (!a.currentGrade && r.currentGrade) { a.currentGrade = String(r.currentGrade); }
+  if (a.grade && a.currentGrade) { var nm = stream === 'Technical' ? ['TG1', 'TG2', 'TG3', 'TG4', 'TG5'] : ['G1', 'G2', 'G3', 'G4', 'G5'], ca = nm.indexOf(a.currentGrade), ga = nm.indexOf(a.grade); a.match = ca < 0 ? 'Not comparable' : ca === ga ? 'Same grade' : ca < ga ? 'Evidence supports a higher grade' : 'Assigned grade is above the evidence'; }
+  return a;
+}
+/** Grade and pay check for a pasted list. Nothing is saved. */
+Svc.assessBatch = function (user, p) {
+  Auth.require(user, 'assessment'); var C = Ctx.get(), rows = (p.rows || []).slice(0, 300);
+  if (!rows.length) throw Fail('Paste at least one row.');
+  return { rows: rows.map(function (r) { return assessRow_(C, r); }) };
+};
+/** Grade and pay check for every employee on file (current period). */
+Svc.assessAll = function (user, p) {
+  Auth.require(user, 'assessment'); var periodId = p.period || Calc.defaultPeriod();
+  var rows = Calc.all(periodId).map(function (r) { var a = r.assessment || {}; return { id: r.id, name: r.name, department: r.department, role: r.role, stream: r.stream, grade: r.grade, salary: r.base, band: r.bandPosition, a: a }; });
+  var cnt = {}; rows.forEach(function (r) { var k = r.a.verdict || r.a.status || '—'; cnt[k] = (cnt[k] || 0) + 1; });
+  return { rows: rows, counts: cnt };
+};
 Svc.demoLoad = function (user) { Auth.require(user, 'loadDemo'); var r = loadDemoData(user); return r; };
 Svc.demoClear = function (user) { Auth.require(user, 'loadDemo'); return clearDemoData(user); };
-
 
 /* ===================== Files.gs ===================== */
 /**
@@ -4035,7 +4172,6 @@ FileSvc.proofRemove = function (user, p) {
   Files.trash(c.proofId); DB.update('cert', c.id, { proofId: '', proofName: '', proofMime: '' }); DB.audit(user, 'cert.proof', 'cert', c.id, 'Proof removed'); return { id: c.id };
 };
 
-
 /* ===================== Api.gs ===================== */
 /**
  * Api.gs – web-app entry points.
@@ -4043,7 +4179,7 @@ FileSvc.proofRemove = function (user, p) {
  * Every call: identify user -> check action -> (lock if write) -> service -> uniform {ok,data|error} reply.
  */
 var ACTIONS = {
-  bootstrap: { fn: 'bootstrap' }, calcPreview: { fn: 'calcPreview' },
+  bootstrap: { fn: 'bootstrap' }, calcPreview: { fn: 'calcPreview' }, assessBatch: { fn: 'assessBatch' }, assessAll: { fn: 'assessAll' },
   employeeList: { fn: 'employeeList' }, employeeOptions: { fn: 'employeeOptions' }, employeeGet: { fn: 'employeeGet' },
   employeeSave: { fn: 'employeeSave', write: 1 }, employeeSetStatus: { fn: 'employeeSetStatus', write: 1 }, backPay: { fn: 'backPay', write: 1 },
   certList: { fn: 'certList' }, certSave: { fn: 'certSave', write: 1 }, certDecide: { fn: 'certDecide', write: 1 }, certDelete: { fn: 'certDelete', write: 1 },
@@ -4309,6 +4445,7 @@ function buildNav() {
   if (r === 'EMPLOYEE') items.push({ id: 'employee', label: 'My profile', ic: 'users', hash: '#/employee/' + u.employeeId });
   else if (can('viewAllEmployees') || r === 'SUPERVISOR') items.push({ id: 'employees', label: r === 'SUPERVISOR' ? 'My team' : 'Employees', ic: 'users', hash: '#/employees' });
   if (r !== 'ADMIN') items.push({ id: 'certs', label: 'Certificates', ic: 'cert', hash: '#/certs' });
+  if (can('assessment')) items.push({ id: 'assess', label: 'Grade assessment', ic: 'cert', hash: '#/assessment' });
   if (can('calculator')) items.push({ id: 'calc', label: 'Calculator', ic: 'pay', hash: '#/calculator' });
   if (can('viewRegister')) items.push({ id: 'work', label: 'Work & timesheets', ic: 'work', hash: '#/work' });
   if (can('approve')) items.push({ id: 'approvals', label: 'Approvals', ic: 'check', hash: '#/approvals', badge: 'approvals' });
@@ -4365,6 +4502,7 @@ var ROUTES = [
   [/^#\/employee\/([^\/]+)(?:\/(\w+))?$/, 'employees', function (m) { return pageProfile(decodeURIComponent(m[1]), m[2]); }],
   [/^#\/certs$/, 'certs', function () { return pageCerts(); }],
   [/^#\/work(?:\/(\w+))?$/, 'work', function (m) { return pageWork(m[1]); }],
+  [/^#\/assessment$/, 'assess', function () { return pageAssess(); }],
   [/^#\/calculator$/, 'calc', function () { return pageCalc(); }],
   [/^#\/approvals$/, 'approvals', function () { return pageApprovals(); }],
   [/^#\/tasks$/, 'tasks', function () { return pageTasks(); }],
@@ -4510,6 +4648,7 @@ function tabOverview(d) {
   var right = h('div', { class: 'grid', style: 'align-content:start' });
   right.appendChild(h('div', { class: 'card' }, h('h3', null, 'Pay position'), pv ? [h('div', { class: 'row', style: 'gap:24px' }, h('div', null, h('div', { class: 'muted small' }, 'Current salary'), h('div', { style: 'font-size:22px;font-weight:700' }, money(r.base))), h('div', null, h('div', { class: 'muted small' }, 'Effective'), h('div', null, fdate(e.salaryEffective)))), bandBar(r), dl([['Latest rating', e.rating], ['Last appraisal', fdate(e.lastAppraisal) + ' (' + e.appraisalStatus + ')'], ['Next appraisal due', fdate(r.nextAppraisalDue)], ['Appraisal check', badge(r.appraisalCheck, r.appraisalCheck === 'Overdue' ? 'bad' : 'ok')], ['Indicative review range', r.reviewLow !== undefined ? pct(r.reviewLow) + ' – ' + pct(r.reviewHigh) : null], ['Back pay approved by CEO', e.backPayApproved]])] : h('p', { class: 'muted' }, 'Pay details are visible to HR, Finance and the CEO.')));
   right.appendChild(h('div', { class: 'card' }, h('h3', null, 'Identity documents (offshore gate)'), dl([['Passport', e.passportHeld === 'Yes' ? 'Held · expires ' + fdate(e.passportExpiry) : 'Not held'], ['Ghana Card', e.ghanaCardHeld === 'Yes' ? 'Held · expires ' + fdate(e.ghanaCardExpiry) : 'Not held'], ['Valid for offshore travel', badge(r.idValid ? 'Yes' : 'No', r.idValid ? 'ok' : 'warn')]]), e.notes ? h('p', { class: 'small muted mt' }, 'Notes: ' + e.notes) : null));
+  if (pv && r && r.assessment) { var ac = assessCard(r.assessment, e.salary); if (ac) right.appendChild(ac); }
   g.appendChild(right); return g;
 }
 function tabPay(d) {
@@ -4898,7 +5037,7 @@ function viewProof(c) {
 /* ============================ compensation calculator (what-if, nothing saved) ============================ */
 function pageCalc() {
   var B = S.boot, L = B.lists, O = B.options, CI = B.calc || { roleGrade: {}, grades: [] };
-  var st = { stream: 'Technical', role: '', employmentType: 'Permanent', salary: '', department: '', tier: 'Experienced', risk: '', rating: '', years: '', standingAllowances: 'Yes',
+  var st = { stream: 'Technical', role: '', employmentType: 'Permanent', salary: '', department: '', tier: 'Experienced', risk: '', rating: '', years: '', education: '', profCert: 'None', responsibility: '', standingAllowances: 'Yes',
     deploymentFlag: 'Yes', passportHeld: 'Yes', ghanaCardHeld: 'Yes', daysWorked: 22, certs: [], exceptionNote: '',
     offshore: { days: 0, specialist: 'No', competency: '', vdeck: 'None', teamLead: 'No', rope: 'None' }, assignments: [] };
   var out = h('div'), timer = null, seq = 0, certFilter = '';
@@ -4949,7 +5088,10 @@ function pageCalc() {
     form.appendChild(h('div', { class: 'card' }, h('h3', null, '2 · Salary and performance'), h('div', { class: 'grid g2' },
       inp('Net monthly salary (GHS)', 'salary', { ph: gi && Number(gi.g.mid) > 0 ? 'blank = band midpoint (' + num(gi.g.mid) + ')' : '', help: 'Leave blank to use the band midpoint.' }),
       sel('Latest performance rating', 'rating', L.Rating, { blank: '—' }),
-      inp('Years of relevant experience', 'years'),
+      inp('Years in the field', 'years'),
+      sel('Highest education', 'education', L.EducationLevel, { blank: '—', help: 'With years and responsibility, gives the evidence-based grade.' }),
+      sel('Scope of responsibility', 'responsibility', L.Responsibility, { blank: '—' }),
+      sel('Professional certification / membership', 'profCert', L.ProfCert),
       sel('Working-conditions risk', 'risk', L.Risk, { blank: '—' })),
       h('div', { class: 'fld mt' }, h('label', null, 'Exception justification (needed if the salary is outside the band)'), h('input', { type: 'text', value: st.exceptionNote, placeholder: 'Documented justification and CEO approval reference', oninput: function (ev) { st.exceptionNote = ev.target.value; calc(); } }))));
     form.appendChild(h('div', { class: 'card' }, h('h3', null, '3 · Month and allowances'), h('div', { class: 'grid g2' },
@@ -4988,6 +5130,8 @@ function pageCalc() {
     var pos = h('div', { class: 'card' }, h('h3', null, 'Pay position in the grade'), r.grade ? h('div', { class: 'small muted' }, 'Grade ' + r.grade + ' · ' + r.role) : null, bandBar(r) || h('div', { class: 'small muted' }, 'Choose a role.'));
     if (r.reviewLow !== null && r.reviewLow !== undefined) pos.appendChild(h('div', { class: 'small mt' }, 'Indicative review range for this rating: ', h('b', null, Math.round(r.reviewLow * 100) + '% – ' + Math.round(r.reviewHigh * 100) + '%')));
     res.appendChild(pos);
+    if (r.assessment && r.assessment.status !== 'OK' && st.education === '') { /* show hint only */ }
+    var ac = assessCard(r.assessment, !r.salaryFromMidpoint); if (ac) res.appendChild(ac);
     var rd = r.readiness || {}, rc = h('div', { class: 'card' }, h('h3', null, 'Progression readiness (advisory only)'), h('div', null, badge(rd.indicator || '—')),
       rd.nextGrade ? h('div', { class: 'small mt' }, 'Next grade ' + rd.nextGrade + (rd.score !== null && rd.score !== undefined ? ' · score ' + Math.round(rd.score * 100) + '%' : '')) : null,
       (rd.notes || []).length ? h('ul', { class: 'small' }, rd.notes.map(function (n) { return h('li', null, n); })) : null,
@@ -5009,6 +5153,86 @@ function pageCalc() {
   out.appendChild(pageHead('Compensation calculator', 'Pick the conditions; the compensation is worked out with the policy rules. Nothing is saved.'));
   out.appendChild(h('div', { class: 'grid g32', style: 'align-items:start' }, form, h('div', { class: 'stack', style: 'position:sticky;top:76px' }, res)));
   return out;
+}
+</script>
+<script>
+/* ============================ evidence-based grade and pay check ============================ */
+var ASSESS_COLS = ['Name or ID', 'Stream', 'Education', 'Years in field', 'Scope of responsibility', 'Certificates', 'Rating', 'Current salary', 'Current grade'];
+function verdictBadge(a) {
+  if (!a || a.status !== 'OK') return badge(a && a.status ? a.status : '—', 'warn');
+  if (!a.verdict) return badge('No salary entered', 'info');
+  return badge(a.verdict, a.verdict.indexOf('Consistent') === 0 ? 'ok' : 'warn');
+}
+function assessCard(a, sal) {
+  if (!a) return null;
+  if (a.status !== 'OK') return h('div', { class: 'card' }, h('h3', null, 'Evidence-based grade'), h('div', { class: 'small muted' }, a.status || 'Not available'));
+  var C = a.comp, bars = [['Years in the field', C.experience], ['Education', C.education], ['Certificates', C.certification], ['Scope of responsibility', C.responsibility]].concat(C.performance ? [['Performance', C.performance]] : []);
+  var card = h('div', { class: 'card' }, h('h3', null, 'Evidence-based grade (decision support)'),
+    h('div', { class: 'row', style: 'gap:18px;align-items:baseline' }, h('div', { style: 'font-size:28px;font-weight:700' }, a.grade), h('div', null, h('div', null, a.gradeLabel), h('div', { class: 'small muted' }, 'Evidence score ' + a.score.toFixed(2) + ' / 5'))),
+    a.currentGrade ? h('div', { class: 'small mt' }, 'Assigned grade ' + a.currentGrade + ' · ', badge(a.match || '—', a.match === 'Same grade' ? 'ok' : 'warn')) : null,
+    h('div', { class: 'mt' }, bars.map(function (b) { return h('div', { class: 'row small', style: 'gap:8px;margin:3px 0' }, h('span', { style: 'width:150px' }, b[0]), h('span', { style: 'flex:1;height:8px;background:var(--line);border-radius:4px;overflow:hidden' }, h('span', { style: 'display:block;height:100%;width:' + (b[1] / 5 * 100) + '%;background:var(--accent)' })), h('span', { style: 'width:28px;text-align:right' }, (Math.round(b[1] * 10) / 10))); })));
+  if (a.expected) card.appendChild(h('div', { class: 'mt' }, h('div', { class: 'small muted' }, 'Pay the evidence supports (' + a.zone + ')'), h('div', { style: 'font-size:20px;font-weight:700' }, money(a.zoneLow) + ' – ' + money(a.zoneHigh)), h('div', { class: 'small muted' }, 'Indicative point ' + money(a.expected)),
+    sal ? h('div', { class: 'mt small' }, verdictBadge(a), a.gap ? ' ' + (a.gap > 0 ? '+' : '') + money(a.gap) + ' from the nearest edge of the range' : '') : null));
+  (a.notes || []).forEach(function (n) { card.appendChild(h('div', { class: 'small muted mt' }, n)); });
+  card.appendChild(h('div', { class: 'small muted mt' }, 'Advisory only. Grades and pay change only through the approval process.'));
+  return card;
+}
+function assessTable(rows, mode) {
+  var cols = [
+    { h: mode === 'all' ? 'Employee' : 'Name / ID', f: function (r) { return mode === 'all' ? h('a', { href: '#/employee/' + r.id }, r.name) : r.label; } },
+    mode === 'all' ? { h: 'Role', f: function (r) { return r.role || ''; } } : { h: 'Stream', f: function (r) { return r.a.stream || ''; } },
+    { h: 'Assigned', f: function (r) { return r.a.currentGrade || ''; } },
+    { h: 'Evidence grade', f: function (r) { return r.a.grade ? h('b', null, r.a.grade) : badge(r.a.status || '—', 'warn'); } },
+    { h: 'Score', num: 1, f: function (r) { return r.a.score ? r.a.score.toFixed(2) : ''; } },
+    { h: 'Grade check', f: function (r) { return r.a.match ? badge(r.a.match, r.a.match === 'Same grade' ? 'ok' : 'warn') : ''; } },
+    { h: 'Salary', num: 1, f: function (r) { return r.a.salary ? num(r.a.salary) : ''; } },
+    { h: 'Supported range', num: 1, f: function (r) { return r.a.zoneLow ? num(r.a.zoneLow) + ' – ' + num(r.a.zoneHigh) : ''; } },
+    { h: 'Pay check', f: function (r) { return r.a.status === 'OK' && r.a.salary ? verdictBadge(r.a) : ''; } }];
+  return table(cols, rows, { empty: 'No rows.' });
+}
+function flat(rows, mode) { return rows.map(function (r) { var a = r.a; return [mode === 'all' ? r.name : r.label, r.role || '', a.currentGrade || '', a.grade || '', a.score || '', a.match || '', a.salary || '', a.zoneLow || '', a.zoneHigh || '', a.verdict || a.status || '']; }); }
+var FLAT_HEAD = ['Name / ID', 'Role', 'Assigned grade', 'Evidence grade', 'Score', 'Grade check', 'Salary', 'Supported low', 'Supported high', 'Pay check'];
+function pageAssess() {
+  var tab = 'all', root = h('div'), holder = h('div'), only = false;
+  var tabs = h('div', { class: 'tabs' });
+  function drawTabs() { tabs.innerHTML = ''; [['all', 'Employees on file'], ['paste', 'Paste a list']].forEach(function (t) { tabs.appendChild(h('button', { class: 'tab' + (tab === t[0] ? ' on' : ''), onclick: function () { tab = t[0]; drawTabs(); drawBody(); } }, t[1])); }); }
+  function drawBody() {
+    holder.innerHTML = '';
+    if (tab === 'all') {
+      holder.appendChild(h('div', { class: 'muted small' }, 'Loading…'));
+      call('assessAll', { period: S.period }).then(function (d) {
+        if (!d) return; holder.innerHTML = '';
+        var cnt = d.counts, rows = d.rows;
+        holder.appendChild(h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap;margin-bottom:10px' }, Object.keys(cnt).map(function (k) { return h('span', { class: 'badge ' + (k.indexOf('Consistent') === 0 ? 'ok' : 'warn') }, k + ': ' + cnt[k]); }),
+          h('div', { class: 'sp' }), h('label', { class: 'small row', style: 'gap:6px' }, h('input', { type: 'checkbox', onchange: function (ev) { only = ev.target.checked; paint(); } }), 'Show only rows needing review'),
+          h('button', { class: 'btn sm', onclick: function () { csvDownload('grade-assessment.csv', FLAT_HEAD, flat(rows, 'all')); } }, 'Download CSV')));
+        var box = h('div', { class: 'card flush' }); holder.appendChild(box);
+        function paint() { box.innerHTML = ''; var rs = rows.filter(function (r) { return !only || (r.a.status === 'OK' && (r.a.match && r.a.match !== 'Same grade' || (r.a.verdict && r.a.verdict.indexOf('Consistent') !== 0))) || (r.a.status && r.a.status.indexOf('Needs') === 0); }); box.appendChild(assessTable(rs, 'all')); }
+        paint();
+      });
+    } else {
+      var ta = h('textarea', { rows: 8, style: 'width:100%;font-family:monospace;font-size:12px', placeholder: ASSESS_COLS.join('\t') });
+      var resBox = h('div', { class: 'mt' });
+      holder.appendChild(h('div', { class: 'card' }, h('h3', null, 'Grade and pay check for a list'),
+        h('p', { class: 'small muted' }, 'Copy rows from Excel (with or without a header row) and paste them below. Columns in this order: ' + ASSESS_COLS.join(' · ') + '. Education and scope of responsibility use the wording in the lists below. Certificates can be typed as free text, separated by semicolons. Nothing is saved.'),
+        h('div', { class: 'small muted' }, h('b', null, 'Education: '), S.boot.lists.EducationLevel.join(' | ')), h('div', { class: 'small muted' }, h('b', null, 'Scope: '), S.boot.lists.Responsibility.join(' | ')),
+        h('div', { class: 'mt' }, ta), h('div', { class: 'row mt', style: 'gap:8px' },
+          h('button', { class: 'btn primary', onclick: run }, 'Assess'),
+          h('button', { class: 'btn', onclick: function () { ta.value = ['Sample A\tTechnical\t' + S.boot.lists.EducationLevel[1] + '\t8\t' + S.boot.lists.Responsibility[2] + '\tNDT Level II; IRATA Level 2; Rigger stage 3\tMeets Expectations\t9000\tTG3', 'Sample B\tTechnical\t' + S.boot.lists.EducationLevel[0] + '\t1\t' + S.boot.lists.Responsibility[0] + '\tBOSIET\t\t3800\tTG1', 'Sample C\tAdmin\t' + S.boot.lists.EducationLevel[3] + '\t6\t' + S.boot.lists.Responsibility[2] + '\t\tExceeds Expectations\t8000\tG3'].join('\n'); } }, 'Load sample rows'))));
+      holder.appendChild(resBox);
+      function run() {
+        var lines = ta.value.split(/\r?\n/).filter(function (l) { return l.trim(); }); if (lines.length && /^name|^employee/i.test(lines[0])) lines.shift();
+        var rows = lines.map(function (l) { var c = l.split('\t'); return { label: c[0], stream: c[1], education: c[2], years: (c[3] || '').trim(), responsibility: c[4], certsText: c[5], rating: c[6], salary: (c[7] || '').replace(/[^0-9.]/g, ''), currentGrade: (c[8] || '').trim() }; });
+        if (!rows.length) { toast('Paste some rows first.', 'bad'); return; }
+        call('assessBatch', { rows: rows }).then(function (d) { if (!d) return; resBox.innerHTML = ''; var rr = d.rows.map(function (a) { return { label: a.label, role: a.role, a: a }; });
+          resBox.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, h('b', null, rr.length + ' rows assessed'), h('div', { class: 'sp' }), h('button', { class: 'btn sm', onclick: function () { csvDownload('grade-assessment.csv', FLAT_HEAD, flat(rr, 'paste')); } }, 'Download CSV')));
+          resBox.appendChild(h('div', { class: 'card flush' }, assessTable(rr, 'paste'))); });
+      }
+    }
+  }
+  drawTabs(); drawBody();
+  root.appendChild(pageHead('Grade assessment', 'Grades worked out from years in the field, education, certificates and scope of responsibility, then checked against pay. Advisory only.'));
+  root.appendChild(tabs); root.appendChild(holder); return root;
 }
 </script>
 <script>
